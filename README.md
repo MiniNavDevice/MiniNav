@@ -20,6 +20,7 @@ H.264 map video and decodes it on the ESP32-S3.
 - Day/night themes follow Android Auto's night mode.
 - Optional full screen: hides Android Auto's app bar so the map fills the display.
 - Optional touch: taps go to Android Auto (launcher, app lists).
+- Stays in step with the voice: if the map falls behind the phone, it skips ahead to the live picture.
 - Built-in demo drive that works without a phone.
 - Flips the picture when the board is turned over.
 
@@ -85,6 +86,7 @@ Change names and passwords with `idf.py menuconfig` → *MiniNav (Android Auto m
 | Phone hotspot name / password | MiniNavHotspot / mininav123 |
 | Video density (bigger labels when higher) | 200 dpi |
 | 320x240 map instead of 640x480 (much faster, text a little less smooth) | on |
+| Short note on the screen when the map caught up with the phone (for testing) | off |
 | Hide Android Auto's app bar | on |
 | Right-hand drive | on |
 

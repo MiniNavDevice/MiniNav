@@ -4,13 +4,13 @@
 //
 // Flow control: the phone may have CONFIG_AAM_MAX_UNACKED frames in flight. A frame is acked
 // when the decoder takes it, so the next one crosses the WiFi while this one decodes and the
-// phone paces itself to our decode speed.
+// phone paces itself to our decode speed. Phones can send past that window though, and then the
+// picture falls behind; see "catching up" below.
 #include <string.h>
 #include <stdio.h>
 #include <atomic>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -22,29 +22,44 @@
 
 static const char *TAG = "video";
 
-#define AU_SLOTS 4
-#define AU_CAP (512 * 1024)
+#define AU_CAP (512 * 1024)             // largest access unit taken
+#define RING_CAP (2048 * 1024)          // bytes of waiting video: over 10 s of a moving map
+#define RING_AUS 256                    // and how many access units that may be
+#define DEMO_AHEAD 4                    // the demo clip is read no further ahead than this
 
 typedef struct {
-    uint8_t *data;
-    int len;
+    uint32_t off;        // in s_ring: cfg_len bytes of new parameter sets, then the access unit
+    int cfg_len, len;
+    int64_t at;          // when it arrived, our clock
+    int64_t stamp;       // the phone's timestamp for it, in the phone's clock and unit
     bool from_phone;
-    bool idr;        // keyframe
-    bool ref;        // later frames may refer to this picture (nal_ref_idc != 0)
-    bool new_seq;    // keyframe or new parameter sets: the decoder may reallocate its pictures
+    bool idr;            // keyframe
+    bool ref;            // later frames may refer to this picture (nal_ref_idc != 0)
+    bool new_seq;        // keyframe or new parameter sets: the decoder may reallocate its pictures
+    bool acked;
 } au_slot;
 
-static au_slot s_slots[AU_SLOTS];
-static QueueHandle_t s_free_q, s_ready_q;
+// Access units wait in a ring buffer. They are numbered; s_tail is the one being decoded, s_head
+// the next to arrive.
+static uint8_t *s_ring;
+static au_slot *s_aus;                      // number n is at [n % RING_AUS]
+static uint32_t s_head, s_tail, s_wr;       // s_wr: end of the newest unit in s_ring
+static uint32_t s_skip_to;                  // units before this one are skipped, not decoded
+static volatile bool s_catching_up;         // asked for a keyframe to jump to; it has not been decoded yet
+static volatile bool s_far_behind;          // no keyframe asked for, but one would be welcome
+static portMUX_TYPE s_ring_lock = portMUX_INITIALIZER_UNLOCKED;   // guards all of the above
+static SemaphoreHandle_t s_push_lock;       // the phone and the demo push from different tasks
+static SemaphoreHandle_t s_avail, s_space;  // a unit arrived; a unit is done with
 static volatile bool s_need_idr = true;     // decoder waits for an IDR before it accepts P-frames
 static volatile bool s_reset_req;
-static uint8_t s_codec_cfg[1024];
-static volatile int s_codec_cfg_len;
-static volatile bool s_codec_cfg_new;
-static portMUX_TYPE s_cfg_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t s_codec_cfg[1024];           // network task only: goes out with the next access unit
+static int s_codec_cfg_len;
+static bool s_codec_cfg_new;
 
 // stats (read by app_main)
 uint32_t g_vid_frames, g_vid_dropped, g_vid_decode_us, g_vid_scale_us, g_vid_wait_us, g_vid_idle_us, g_vid_errors;  // stats only
+uint32_t g_vid_lag_ms, g_vid_lag_n, g_vid_lag_max, g_vid_queue_max;    // how far behind the phone's frames are shown
+uint32_t g_vid_undrawn, g_vid_quiet_us, g_vid_quiet_n, g_vid_jumps, g_vid_skipped;
 
 // What an access unit holds, read from its NAL headers up to and including the first slice.
 struct au_info { bool idr, ref, params; };
@@ -83,7 +98,19 @@ static void avcc_to_annexb(uint8_t *p, int n) {
     }
 }
 
-bool video_push_au(const uint8_t *data, int len, bool from_phone) {
+// Where `need` bytes fit in the ring, -1 if they do not. Call with s_ring_lock held.
+static int ring_find(int need) {
+    if (s_head == s_tail) return 0;
+    if (s_head - s_tail >= RING_AUS) return -1;
+    int oldest = s_aus[s_tail % RING_AUS].off, w = s_wr;
+    if (w > oldest) {
+        if (need <= RING_CAP - w) return w;
+        return need < oldest ? 0 : -1;
+    }
+    return need < oldest - w ? w : -1;
+}
+
+bool video_push_au(const uint8_t *data, int len, bool from_phone, int64_t stamp) {
     if (from_phone && g_app.demo) app_toggle_demo("phone video arrived");
     if (!from_phone && !g_app.demo) return true;
     if (len <= 0 || len > AU_CAP) { g_vid_dropped++; return false; }
@@ -94,37 +121,83 @@ bool video_push_au(const uint8_t *data, int len, bool from_phone) {
         if (from_phone) aap_request_keyframe();
         return false;
     }
-    int idx;
-    // Phones can send past the window we announce (Open Headunit saw it too). Waiting a little
-    // pushes back through TCP instead of dropping a P-frame and forcing a keyframe cycle.
-    if (xQueueReceive(s_free_q, &idx, from_phone ? pdMS_TO_TICKS(1500) : portMAX_DELAY) != pdTRUE) {
-        // The phone sent more than the window allows: drop and resync on the next IDR.
+    int64_t now = esp_timer_get_time(), give_up = now + 1500000;
+    xSemaphoreTake(s_push_lock, portMAX_DELAY);
+    int cfg_len = from_phone && s_codec_cfg_new ? s_codec_cfg_len : 0;
+    int need = (cfg_len + len + 3) & ~3, off;
+    for (;;) {
+        portENTER_CRITICAL(&s_ring_lock);
+        off = from_phone || s_head - s_tail < DEMO_AHEAD ? ring_find(need) : -1;
+        portEXIT_CRITICAL(&s_ring_lock);
+        if (off >= 0) break;
+        xSemaphoreTake(s_space, pdMS_TO_TICKS(100));
+        if (from_phone ? esp_timer_get_time() < give_up : g_app.demo) continue;
+        xSemaphoreGive(s_push_lock);
+        if (!from_phone) return true;
+        // Seconds of video are waiting and the decoder does not get on: drop and resync on the next IDR.
         g_vid_dropped++;
         s_need_idr = true;
         ESP_LOGW(TAG, "decoder queue full, frame dropped; waiting for a keyframe");
         aap_request_keyframe();
         return false;
     }
-    au_slot *s = &s_slots[idx];
-    memcpy(s->data, data, len);
-    if (!is_annexb(s->data, len)) avcc_to_annexb(s->data, len);
-    s->len = len;
-    s->from_phone = from_phone;
-    s->idr = au.idr;
-    s->ref = au.ref;
-    s->new_seq = au.idr || au.params;
+    if (cfg_len) { memcpy(s_ring + off, s_codec_cfg, cfg_len); s_codec_cfg_new = false; }
+    uint8_t *p = s_ring + off + cfg_len;
+    memcpy(p, data, len);
+    if (!is_annexb(p, len)) avcc_to_annexb(p, len);
+    au_slot s = {};
+    s.off = off;
+    s.cfg_len = cfg_len;
+    s.len = len;
+    s.at = now;
+    s.stamp = stamp;
+    s.from_phone = from_phone;
+    s.idr = au.idr;
+    s.ref = au.ref;
+    s.new_seq = au.idr || au.params;
     if (au.idr) s_need_idr = false;
-    xQueueSend(s_ready_q, &idx, portMAX_DELAY);
+    portENTER_CRITICAL(&s_ring_lock);
+    if (from_phone && s_catching_up) s.acked = true;     // keep them coming, the keyframe is behind them
+    if (from_phone && s.idr && (s_catching_up || s_far_behind)) s_skip_to = s_head;   // nothing before it matters any more
+    s_aus[s_head % RING_AUS] = s;
+    s_wr = off + need;
+    s_head++;
+    portEXIT_CRITICAL(&s_ring_lock);
+    xSemaphoreGive(s_avail);
+    xSemaphoreGive(s_push_lock);
+    if (s.acked) aap_queue_video_ack();
     return true;
 }
 
+// Waits up to 500 ms for the oldest access unit. It stays in the ring until au_done.
+static bool au_take(au_slot *s, bool *skip) {
+    for (;;) {
+        portENTER_CRITICAL(&s_ring_lock);
+        uint32_t waiting = s_head - s_tail;
+        if (waiting) *s = s_aus[s_tail % RING_AUS];
+        *skip = (int32_t)(s_skip_to - s_tail) > 0;
+        portEXIT_CRITICAL(&s_ring_lock);
+        if (waiting) {
+            if (s->from_phone && waiting > g_vid_queue_max) g_vid_queue_max = waiting;
+            return true;
+        }
+        if (xSemaphoreTake(s_avail, pdMS_TO_TICKS(500)) != pdTRUE) return false;
+    }
+}
+
+static void au_done(void) {
+    portENTER_CRITICAL(&s_ring_lock);
+    s_tail++;
+    portEXIT_CRITICAL(&s_ring_lock);
+    xSemaphoreGive(s_space);
+}
+
+// Called by the task that pushes the phone's video: the decoder gets it with the next access unit.
 void video_set_codec_config(const uint8_t *data, int len) {
     if (len > (int)sizeof s_codec_cfg) return;
-    portENTER_CRITICAL(&s_cfg_lock);
     memcpy(s_codec_cfg, data, len);
     s_codec_cfg_len = len;
     s_codec_cfg_new = true;
-    portEXIT_CRITICAL(&s_cfg_lock);
 }
 
 void video_reset(void) {
@@ -295,10 +368,146 @@ static void show_frame(const uint8_t *yuv, int w, int h, bool background) {
     if (!background) job_finish();
 }
 
+// ---- catching up ------------------------------------------------------------------------------
+// Every frame builds on the one before, so a late frame cannot simply be left out. If the phone
+// sends faster than we decode, frames pile up and the map shows where the car was seconds ago.
+//  - From LATE_US behind, only every second picture is drawn. All are still decoded, but with the
+//    memory bus and core 0 to themselves.
+//  - From JUMP_US behind, the phone is asked for a keyframe. The waiting frames keep playing while
+//    the network task reads on; when the keyframe arrives, everything before it is skipped.
+#define LATE_US 200000
+#define JUMP_US 500000
+#define JUMP_AFTER 8          // frames in a row that late, so one slow frame does not count
+#define STARVED_US 100000     // the decoder waited this long for a frame: there is no pile
+#define ASK_EVERY_US 5000000  // at most one jump in this time; longer if they do not help
+
+// The phone's timestamps say how late a frame is: compared to our clock, the least delayed frame so
+// far is the reference. The two clocks drift apart, so the reference is allowed 100 ppm.
+// Their unit is not documented (microseconds, it seems), so it is worked out from the first second.
+static struct {
+    bool started, known;
+    int unit;                 // 0 ns, 1 us, 2 ms
+    int64_t at0, stamp0, at_last;
+    int64_t base[3];          // smallest arrival time - timestamp seen, for each unit
+} s_clk;
+
+static int64_t stamp_us(int64_t stamp, int unit) { return unit == 0 ? stamp / 1000 : unit == 1 ? stamp : stamp * 1000; }
+
+// How long ago the phone made this frame, not counting the usual delay. Until the timestamps make
+// sense: how long it has been waiting here.
+static int64_t frame_lag(const au_slot &s, int64_t now) {
+    auto &c = s_clk;
+    int64_t waited = now - s.at;
+    if (!c.started || (c.known && stamp_us(s.stamp, c.unit) < stamp_us(c.stamp0, c.unit) - 1000000)) {
+        c = {};
+        c.started = true;
+        c.at0 = c.at_last = s.at;
+        c.stamp0 = s.stamp;
+        for (int u = 0; u < 3; u++) c.base[u] = s.at - stamp_us(s.stamp, u);
+        return waited;
+    }
+    int64_t creep = (s.at - c.at_last) / 10000;
+    c.at_last = s.at;
+    for (int u = 0; u < 3; u++) {
+        int64_t ofs = s.at - stamp_us(s.stamp, u);
+        c.base[u] = ofs < c.base[u] + creep ? ofs : c.base[u] + creep;
+    }
+    if (!c.known) {
+        int64_t dt = s.at - c.at0, ds = s.stamp - c.stamp0;
+        if (dt < 1000000) return waited;
+        if (ds <= dt / 30000 || ds / 30000 >= dt) { c.started = false; return waited; }   // no clock; look again
+        c.unit = ds > dt * 30 ? 0 : ds > dt / 30 ? 1 : 2;
+        c.known = true;
+        static const char *const names[] = { "ns", "us", "ms" };
+        ESP_LOGI(TAG, "phone timestamps are in %s", names[c.unit]);
+    }
+    int64_t lag = now - stamp_us(s.stamp, c.unit) - c.base[c.unit];
+    return lag > waited ? lag : waited;
+}
+
+static bool s_late;               // drawing every second picture
+static bool s_left_out;           // the last picture was not drawn
+static int s_late_frames;         // in a row over JUMP_US
+static int64_t s_asked_at, s_asked_lag, s_ask_next, s_ask_pause = ASK_EVERY_US;
+
+static void catch_up_reset(void) {
+    portENTER_CRITICAL(&s_ring_lock);
+    s_catching_up = false;
+    portEXIT_CRITICAL(&s_ring_lock);
+    s_far_behind = false;
+    s_clk = {};
+    s_late = false;
+    s_late_frames = 0;
+    s_ask_next = 0;
+    s_ask_pause = ASK_EVERY_US;
+}
+
+static void catch_up_end(int64_t now, bool helped) {
+    portENTER_CRITICAL(&s_ring_lock);
+    s_catching_up = false;
+    portEXIT_CRITICAL(&s_ring_lock);
+    s_late_frames = 0;
+    // If a keyframe does not help, more of them will not either.
+    s_ask_pause = helped ? ASK_EVERY_US : s_ask_pause * 2 > 120000000 ? 120000000 : s_ask_pause * 2;
+    s_ask_next = now + s_ask_pause;
+}
+
+// For each frame of the phone about to be decoded. `starved`: the decoder had to wait for it.
+static void catch_up(const au_slot &s, int64_t now, int64_t lag, bool starved) {
+    s_late = !starved && lag > (s_late ? LATE_US / 2 : LATE_US);
+    s_far_behind = !starved && lag > JUMP_US;
+    if (s_catching_up) {
+        // Any keyframe is good to jump to, but the one asked for takes at least 400 ms to come.
+        if (s.idr && s.at - s_asked_at > 400000) {
+            bool helped = lag < s_asked_lag * 6 / 10;
+            ESP_LOGW(TAG, "jumped to a fresh frame after %d ms: was %d ms behind, now %d ms%s", (int)((now - s_asked_at) / 1000),
+                     (int)(s_asked_lag / 1000), (int)(lag / 1000), helped ? "" : " (no help)");
+            g_vid_jumps++;
+#if CONFIG_AAM_LAG_NOTE
+            char note[32];
+            snprintf(note, sizeof note, "Caught up %.1f s", (s_asked_lag - lag) / 1e6f);
+            if (helped) display_toast(note);
+#endif
+            catch_up_end(now, helped);
+        } else if (now - s_asked_at > 4000000) {
+            ESP_LOGW(TAG, "no fresh frame from the phone, %d ms behind", (int)(lag / 1000));
+            catch_up_end(now, false);
+        }
+        return;
+    }
+    s_late_frames = !starved && lag > JUMP_US ? s_late_frames + 1 : 0;
+    if (s_late_frames < JUMP_AFTER || now < s_ask_next || !aap_request_keyframe()) return;
+    s_asked_at = now;
+    s_asked_lag = lag;
+    int acks = 0;
+    portENTER_CRITICAL(&s_ring_lock);
+    s_catching_up = true;
+    uint32_t waiting = s_head - s_tail - 1;
+    for (uint32_t n = s_tail + 1; n != s_head; n++) {
+        au_slot &w = s_aus[n % RING_AUS];
+        if (w.from_phone && !w.acked) { w.acked = true; acks++; }
+    }
+    portEXIT_CRITICAL(&s_ring_lock);
+    while (acks--) aap_queue_video_ack();
+    ESP_LOGW(TAG, "%d ms behind, %u frames waiting: asked for a fresh frame", (int)(lag / 1000), (unsigned)waiting);
+}
+
+// Whether the picture just decoded is left out. Never the last one: it may stay on screen for long.
+static bool leave_out(void) {
+    if (!s_late || s_left_out) return false;
+    portENTER_CRITICAL(&s_ring_lock);
+    bool more = s_head - s_tail > 1;
+    portEXIT_CRITICAL(&s_ring_lock);
+    return more;
+}
+
 // ---- decoder task ---------------------------------------------------------------------------
 static esp_h264_dec_handle_t s_dec;
 static esp_h264_dec_param_sw_handle_t s_dec_param;
 static bool s_dec_fresh;   // no keyframe decoded since it was opened
+static uint8_t *s_cfg;     // the phone's latest parameter sets, up to the frame being decoded
+static int s_cfg_len;
+static bool s_cfg_due;     // the decoder does not have them yet
 
 static bool dec_open(void) {
     s_dec_fresh = true;
@@ -343,10 +552,24 @@ static bool decode(uint8_t *data, int len, bool show, bool ref) {
                 ESP_LOGI(TAG, "stream %dx%d", lw, lh);
             }
             g_vid_frames++;
-            show_frame(out.outbuf, res.width, res.height, ref);
+            s_left_out = leave_out();
+            if (s_left_out) {
+                job_finish();  // the picture before it: the next frame may reuse its memory
+                g_vid_undrawn++;
+            } else {
+                show_frame(out.outbuf, res.width, res.height, ref);
+            }
         }
     }
     return true;
+}
+
+static void dec_reset(void) {
+    s_reset_req = false;
+    dec_close();
+    dec_open();
+    s_cfg_due = true;
+    catch_up_reset();
 }
 
 static void video_task(void *) {
@@ -354,43 +577,66 @@ static void video_task(void *) {
     FILE *dump = NULL;
     int64_t idle_from = 0;   // when the last frame was finished
     for (;;) {
-        int idx;
-        if (xQueueReceive(s_ready_q, &idx, pdMS_TO_TICKS(500)) != pdTRUE) {
-            if (s_reset_req) { s_reset_req = false; dec_close(); dec_open(); }
+        au_slot s;
+        bool skip;
+        if (!au_take(&s, &skip)) {
+            if (s_reset_req) dec_reset();
             continue;
         }
-        au_slot *s = &s_slots[idx];
         int64_t now = esp_timer_get_time();
-        if (idle_from && now - idle_from < 500000) g_vid_idle_us += now - idle_from;  // longer: a still picture or a break
-        if (s->from_phone) aap_queue_video_ack();  // pipelining: the next frame travels while this one decodes
-        if (!s->from_phone && !g_app.demo) { xQueueSend(s_free_q, &idx, portMAX_DELAY); continue; }
-        if (s_reset_req) { s_reset_req = false; dec_close(); dec_open(); s_codec_cfg_new = true; }
+        if (s.from_phone && !s.acked) aap_queue_video_ack();  // pipelining: the next frame travels while this one decodes
+        if (!s.from_phone && !g_app.demo) { au_done(); continue; }
+        if (s_reset_req) dec_reset();
 
+        uint8_t *data = s_ring + s.off;
+        if (s.cfg_len) {
+            memcpy(s_cfg, data, s.cfg_len);
+            s_cfg_len = s.cfg_len;
+            s_cfg_due = true;
+            data += s.cfg_len;
+        }
+        int64_t lag = s.from_phone ? frame_lag(s, now) : 0;
+        if (skip) {
+            g_vid_skipped++;
+            au_done();
+            continue;
+        }
         // Frames queued before a reset or a decode error mean nothing to a new decoder: each one
         // would fail and open yet another decoder. (s_need_idr is set, so a keyframe is on its way.)
-        if (s_dec_fresh && !s->idr) {
+        if (s_dec_fresh && !s.idr) {
             g_vid_dropped++;
-            xQueueSend(s_free_q, &idx, portMAX_DELAY);
+            au_done();
             continue;
         }
 
-        static uint8_t *cfg = (uint8_t *)heap_caps_malloc(1024, MALLOC_CAP_SPIRAM);
-        int cfg_len = 0;
-        portENTER_CRITICAL(&s_cfg_lock);
-        if (s_codec_cfg_new && s->from_phone) { memcpy(cfg, s_codec_cfg, s_codec_cfg_len); cfg_len = s_codec_cfg_len; s_codec_cfg_new = false; }
-        portEXIT_CRITICAL(&s_cfg_lock);
-        if (cfg_len || s->new_seq) {
+        int64_t idle = idle_from ? now - idle_from : 0;
+        if (idle < 500000) g_vid_idle_us += idle;  // longer: a still picture or a break
+        if (s.from_phone) {
+            uint32_t ms = lag / 1000;
+            g_vid_lag_ms += ms;
+            g_vid_lag_n++;
+            if (ms > g_vid_lag_max) g_vid_lag_max = ms;
+            catch_up(s, now, lag, idle > STARVED_US);
+        } else {
+            s_late = false;
+        }
+
+        bool feed_cfg = s_cfg_due && s.from_phone && s_cfg_len;
+        if (feed_cfg || s.new_seq) {
             job_finish();
             h264_fast_reset();
         }
-        if (cfg_len) decode(cfg, cfg_len, false, false);
+        if (feed_cfg) {
+            s_cfg_due = false;
+            decode(s_cfg, s_cfg_len, false, false);
+        }
 
 #if CONFIG_AAM_DUMP_H264
-        if (s->from_phone && sd_ready()) {
+        if (s.from_phone && sd_ready()) {
             if (!dump) dump = fopen("/sdcard/dump.h264", "ab");
             if (dump) {
-                if (cfg_len) fwrite(cfg, 1, cfg_len, dump);
-                fwrite(s->data, 1, s->len, dump);
+                if (feed_cfg) fwrite(s_cfg, 1, s_cfg_len, dump);
+                fwrite(data, 1, s.len, dump);
                 static int n;
                 if (++n % 30 == 0) fflush(dump);
             }
@@ -398,29 +644,32 @@ static void video_task(void *) {
 #endif
         (void)dump;
         s_dec_fresh = false;
-        if (!decode(s->data, s->len, true, s->ref)) {
+        bool quiet = s_left_out;   // nothing is being drawn while this one decodes
+        uint32_t us0 = g_vid_decode_us;
+        if (!decode(data, s.len, true, s.ref)) {
             g_vid_errors++;
             dec_close();
             dec_open();
             s_need_idr = true;
-            s_codec_cfg_new = true;
-            if (s->from_phone) aap_request_keyframe();
+            s_cfg_due = true;
+            if (s.from_phone) aap_request_keyframe();
         }
+        if (quiet) { g_vid_quiet_us += g_vid_decode_us - us0; g_vid_quiet_n++; }
         idle_from = esp_timer_get_time();
         // No delay here: core 1 is the decode core and its idle task is not watched.
-        xQueueSend(s_free_q, &idx, portMAX_DELAY);
+        au_done();
     }
 }
 
 void video_start(void) {
     scale_init();
-    s_free_q = xQueueCreate(AU_SLOTS, sizeof(int));
-    s_ready_q = xQueueCreate(AU_SLOTS, sizeof(int));
-    for (int i = 0; i < AU_SLOTS; i++) {
-        s_slots[i].data = (uint8_t *)heap_caps_malloc(AU_CAP, MALLOC_CAP_SPIRAM);
-        assert(s_slots[i].data);
-        xQueueSend(s_free_q, &i, 0);
-    }
+    s_ring = (uint8_t *)heap_caps_malloc(RING_CAP + 16, MALLOC_CAP_SPIRAM);  // the decoder may read a little too far
+    s_aus = (au_slot *)heap_caps_calloc(RING_AUS, sizeof(au_slot), MALLOC_CAP_SPIRAM);
+    s_cfg = (uint8_t *)heap_caps_malloc(sizeof s_codec_cfg, MALLOC_CAP_SPIRAM);
+    assert(s_ring && s_aus && s_cfg);
+    s_push_lock = xSemaphoreCreateMutex();
+    s_avail = xSemaphoreCreateBinary();
+    s_space = xSemaphoreCreateBinary();
     s_job_go = xSemaphoreCreateBinary();
     s_job_done = xSemaphoreCreateBinary();
     // Below the network, the decoder's second task and the demo feed: none of them should wait for it.

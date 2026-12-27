@@ -430,14 +430,15 @@ static int64_t s_last_kf_request;
 static void focus_regain_cb(void *) {
     if (s_alive) send_video_focus(VIDEO_FOCUS_PROJECTED, true);
 }
-void aap_request_keyframe(void) {
+bool aap_request_keyframe(void) {
     int64_t now = esp_timer_get_time();
-    if (!s_alive || now - s_last_kf_request < 2000000) return;
+    if (!s_alive || now - s_last_kf_request < 2000000) return false;
     s_last_kf_request = now;
     ESP_LOGW(TAG, "requesting a keyframe (video focus cycle)");
     send_video_focus(VIDEO_FOCUS_NATIVE, false);
     esp_timer_stop(s_focus_timer);
     esp_timer_start_once(s_focus_timer, 400000);
+    return true;
 }
 
 static void add_audio_sink(pb_w *w, int ch, int stream_type, int rate, int channels) {
@@ -770,7 +771,9 @@ static void handle_message(uint8_t ch, uint8_t flags, const uint8_t *msg, size_t
                 s_ack_at = 0;
             }
             // 8-byte timestamp, then the access unit. The video task acks when it takes it.
-            if (!video_push_au(p + 8, len - 8, true)) aap_send_video_ack();
+            uint64_t stamp = 0;
+            for (int i = 0; i < 8; i++) stamp = stamp << 8 | p[i];
+            if (!video_push_au(p + 8, len - 8, true, stamp)) aap_send_video_ack();
         } else {
             send_media_ack(ch);
         }

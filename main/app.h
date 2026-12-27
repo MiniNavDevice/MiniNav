@@ -86,15 +86,16 @@ void aap_start(void);
 void aap_send_night(bool night);
 void aap_send_video_ack(void);
 void aap_queue_video_ack(void);  // same, sent from a helper task (used by the decoder)
-void aap_request_keyframe(void);
+bool aap_request_keyframe(void); // false: not connected, or asked less than 2 s ago
 void aap_restart_session(void);  // polite bye-bye, then reconnect (to apply a new layout)
 void aap_send_touch(int action, int x, int y);  // action: 0 down, 1 up, 2 move; x,y in 800x480
 
 // video.cpp
 void video_start(void);
-// Hands a complete access unit (Annex-B) to the decoder. Returns false when the decoder queue is
-// full, in which case the caller still acks and the decoder resyncs on the next IDR.
-bool video_push_au(const uint8_t *data, int len, bool from_phone);
+// Hands a complete access unit (Annex-B) to the decoder. Returns false when it was not taken (queue
+// full, or no keyframe yet): the caller still acks and the decoder resyncs on the next IDR.
+// `stamp`: the phone's timestamp, any unit and origin.
+bool video_push_au(const uint8_t *data, int len, bool from_phone, int64_t stamp);
 void video_set_codec_config(const uint8_t *data, int len);
 void video_reset(void);
 

@@ -42,7 +42,7 @@ static void demo_task(void *) {
                 end = next_start_code(clip, n, end + 3);
                 if (type == 1 || type == 5 || end >= n) break;
             }
-            video_push_au(clip + au_start, end - au_start, false);
+            video_push_au(clip + au_start, end - au_start, false, 0);
             pos = end;
         }
     }

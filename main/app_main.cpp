@@ -18,6 +18,7 @@ static const char *TAG = "main";
 aam_state_t g_app;
 
 extern uint32_t g_aap_rx_bytes, g_aap_decrypt_us, g_aap_frames;
+extern uint32_t g_vid_lag_ms, g_vid_lag_n, g_vid_lag_max, g_vid_queue_max, g_vid_undrawn, g_vid_quiet_us, g_vid_quiet_n, g_vid_jumps, g_vid_skipped;
 extern uint32_t g_vid_frames, g_vid_dropped, g_vid_decode_us, g_vid_scale_us, g_vid_wait_us, g_vid_idle_us, g_vid_errors;
 extern volatile uint32_t g_aap_reply_us;
 extern uint32_t g_lcd_frames, g_lcd_push_us;
@@ -127,19 +128,30 @@ static void stats(void) {
     f0 = g_vid_frames; d0 = g_vid_dropped; dec0 = g_vid_decode_us; sc0 = g_vid_scale_us;
     id0 = g_vid_idle_us;
     wt0 = g_vid_wait_us; lf0 = g_lcd_frames; lp0 = g_lcd_push_us;
+    static uint32_t lm0, ln0, qu0, qn0, ud0, jm0, sk0;
+    uint32_t lm = g_vid_lag_ms - lm0, ln = g_vid_lag_n - ln0, lag_max = g_vid_lag_max, queue_max = g_vid_queue_max;
+    uint32_t qu = g_vid_quiet_us - qu0, qn = g_vid_quiet_n - qn0;
+    lm0 += lm; ln0 += ln; qu0 += qu; qn0 += qn;
+    g_vid_lag_max = g_vid_queue_max = 0;
     rx0 = g_aap_rx_bytes; dc0 = g_aap_decrypt_us; fr0 = g_aap_frames;
     // Only while video is playing. Scaling overlaps the next decode; `wait` is the part the decoder
     // had to wait for, so the decode core is the limit when fps is near 1000 / (decode + wait).
     // `idle` is the time it had no frame to work on; `reply` the phone's fastest answer to an ACK.
+    // `lag`: how late the phone's frames were shown, average/worst; `queue`: most frames waiting here;
+    // `undrawn`: decoded but not drawn; `quiet`: decode time while nothing is drawn; `jumps`: to a fresh
+    // keyframe; `skipped`: frames left out by them.
     // `kept`: blocks h264_fast.cpp did not copy; `slow`: blocks built in PSRAM, for want of internal RAM.
     if (f)
-        ESP_LOGI(TAG, "[perf] %s fps=%.1f decode=%.1fms wait=%.1fms idle=%.1fms scale=%.1fms kept=%u%% slow=%u%% | lcd fps=%.1f push=%.1fms | reply=%.0fms rx=%.0fKB/s frames=%u decrypt=%.2fms/frame | dropped=%u errors=%u | psram %uKB internal %uKB",
+        ESP_LOGI(TAG, "[perf] %s fps=%.1f decode=%.1fms wait=%.1fms idle=%.1fms scale=%.1fms kept=%u%% slow=%u%% | lcd fps=%.1f push=%.1fms | reply=%.0fms rx=%.0fKB/s frames=%u decrypt=%.2fms/frame | dropped=%u errors=%u | lag=%u/%ums queue=%u undrawn=%u quiet=%.1fms jumps=%u skipped=%u | psram %uKB internal %uKB",
                  g_app.demo ? "demo" : stage_name(g_app.stage), f / sec, dec / 1000.0f / f, wt / 1000.0f / f, id / 1000.0f / f, sc / 1000.0f / f,
                  (unsigned)(bl ? 100 * kp / bl : 0), (unsigned)(bl ? 100 * sl / bl : 0),
                  lf / sec, lf ? lp / 1000.0f / lf : 0, reply == UINT32_MAX ? 0 : reply / 1000.0f,
                  rx / 1024.0f / sec, (unsigned)fr, fr ? dc / 1000.0f / fr : 0, (unsigned)dr, (unsigned)g_vid_errors,
+                 (unsigned)(ln ? lm / ln : 0), (unsigned)lag_max, (unsigned)queue_max, (unsigned)(g_vid_undrawn - ud0),
+                 qn ? qu / 1000.0f / qn : 0, (unsigned)(g_vid_jumps - jm0), (unsigned)(g_vid_skipped - sk0),
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) >> 10),
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >> 10));
+    ud0 = g_vid_undrawn; jm0 = g_vid_jumps; sk0 = g_vid_skipped;
 }
 
 extern "C" void app_main(void) {

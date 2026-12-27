@@ -64,6 +64,10 @@ menu "MiniNav (Android Auto minimap)"
         range 1 8
         default 1
 
+    config AAM_LAG_NOTE
+        bool "Show a short note when the map caught up with the phone (for testing)"
+        default n
+
     config AAM_RIGHT_HAND_DRIVE
         bool "Right-hand drive (India, UK, Japan...)"
         default y
