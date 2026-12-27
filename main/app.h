@@ -13,7 +13,18 @@
 #ifndef CONFIG_AAM_HIDE_RAIL
 #define CONFIG_AAM_HIDE_RAIL 0
 #endif
-#define RAIL_PX (80 * CONFIG_AAM_VIDEO_DENSITY / 160)   // 100 px at 200 dpi
+// The part of the 800x480 video that fills the LCD: 640x480 scaled 2:1, or 320x240 shown 1:1.
+#if CONFIG_AAM_SMALL_MAP
+#define VIEW_SCALE 1
+#define VIDEO_MARGIN_W (800 - LCD_W)
+#define VIDEO_MARGIN_H (480 - LCD_H)
+#else
+#define VIEW_SCALE 2
+#define VIDEO_MARGIN_W CONFIG_AAM_VIDEO_MARGIN_W
+#define VIDEO_MARGIN_H CONFIG_AAM_VIDEO_MARGIN_H
+#endif
+#define VIDEO_DENSITY (CONFIG_AAM_VIDEO_DENSITY * VIEW_SCALE / 2)
+#define RAIL_PX (80 * VIDEO_DENSITY / 160)   // 100 px at 200 dpi
 extern volatile int g_video_margin_w;  // margin_width announced to the phone (both sides together)
 extern volatile int g_video_crop_x;    // first column of the 800x480 frame that is shown
 
@@ -86,6 +97,9 @@ void video_start(void);
 bool video_push_au(const uint8_t *data, int len, bool from_phone);
 void video_set_codec_config(const uint8_t *data, int len);
 void video_reset(void);
+
+// h264_fast.cpp
+void h264_fast_reset(void);   // before the decoder opens, closes or gets a keyframe
 
 // demo.cpp
 void demo_start(void);

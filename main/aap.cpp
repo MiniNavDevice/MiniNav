@@ -116,7 +116,9 @@ static uint8_t *s_bio_out; static size_t s_bio_out_len;
 
 // per-stage timing, read by the stats line in app_main
 uint32_t g_aap_rx_bytes, g_aap_decrypt_us, g_aap_frames;  // stats only
-volatile int g_video_margin_w = CONFIG_AAM_VIDEO_MARGIN_W, g_video_crop_x = CONFIG_AAM_VIDEO_MARGIN_W / 2;
+volatile uint32_t g_aap_reply_us = UINT32_MAX;            // shortest time from an ACK to the next video frame
+static volatile uint32_t s_ack_at;                        // when the last ACK went out, 0 = already answered
+volatile int g_video_margin_w = VIDEO_MARGIN_W, g_video_crop_x = VIDEO_MARGIN_W / 2;
 
 // ---- TLS memory BIO -------------------------------------------------------------------------
 static int bio_send(void *, const unsigned char *buf, size_t len) {
@@ -397,7 +399,10 @@ static void send_ping(void) {
 static void ack_task(void *) {
     int64_t last_ping = 0;
     for (;;) {
-        if (ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(250))) aap_send_video_ack();  // one ACK per queued frame
+        if (ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(250))) {  // one ACK per queued frame
+            aap_send_video_ack();
+            s_ack_at = (uint32_t)esp_timer_get_time() | 1;
+        }
         int64_t now = esp_timer_get_time();
         if (now - last_ping >= PING_EVERY_US && s_alive && s_encrypted && !s_bye && !s_restart &&
             g_app.stage >= STAGE_DISCOVERY) {
@@ -482,12 +487,13 @@ static void send_service_discovery_response(void) {
     pb_varint(&y, 2, 2);    // _30 (the enum has _60 = 1, _30 = 2)
     // Layout: hide the rail while touch is off (it is unreachable then anyway).
     bool hide_rail = CONFIG_AAM_HIDE_RAIL && g_app.full_screen && !g_app.touch_enabled;
-    int margin = hide_rail ? 160 - RAIL_PX : CONFIG_AAM_VIDEO_MARGIN_W;
+    // A multiple of 4, so that the crop starts on an even pixel (chroma is shared by pairs).
+    int margin = hide_rail ? (800 - LCD_W * VIEW_SCALE - RAIL_PX) & ~3 : VIDEO_MARGIN_W;
     g_video_margin_w = margin;
     g_video_crop_x = margin / 2 + (hide_rail && !CONFIG_AAM_RIGHT_HAND_DRIVE ? RAIL_PX : 0);
     pb_varint(&y, 3, margin);
-    pb_varint(&y, 4, CONFIG_AAM_VIDEO_MARGIN_H);
-    pb_varint(&y, 5, CONFIG_AAM_VIDEO_DENSITY);
+    pb_varint(&y, 4, VIDEO_MARGIN_H);
+    pb_varint(&y, 5, VIDEO_DENSITY);
     pb_varint(&y, 8, 10000);  // square pixels
     pb_varint(&y, 10, 3);     // MEDIA_CODEC_VIDEO_H264_BP
     pb_init(&x, a, sizeof a);
@@ -758,6 +764,11 @@ static void handle_message(uint8_t ch, uint8_t flags, const uint8_t *msg, size_t
         if (video) {
             if (len <= 8) { aap_send_video_ack(); return; }
             if (g_app.stage < STAGE_VIDEO) app_set_stage(STAGE_VIDEO);
+            if (uint32_t at = s_ack_at) {
+                uint32_t us = (uint32_t)esp_timer_get_time() - at;
+                if (us < g_aap_reply_us) g_aap_reply_us = us;
+                s_ack_at = 0;
+            }
             // 8-byte timestamp, then the access unit. The video task acks when it takes it.
             if (!video_push_au(p + 8, len - 8, true)) aap_send_video_ack();
         } else {
@@ -1077,7 +1088,7 @@ static void aap_task(void *) {
         app_set_stage(STAGE_TCP);
         run_session();
         s_alive = false; s_encrypted = false; s_sock = -1;
-        video_reset();
+        if (!g_app.demo) video_reset();
         ESP_LOGW(TAG, "serial session ended: %s", g_app.error);
         app_set_stage(STAGE_PHONE);
     }
@@ -1102,7 +1113,7 @@ static void aap_task(void *) {
             run_session();
             if (s_bye || s_restart) let_phone_close();
             close_socket();
-            video_reset();
+            if (!g_app.demo) video_reset();   // the demo has nothing to do with the phone
             ESP_LOGW(TAG, "session ended after %d s: %s", (int)((esp_timer_get_time() - t0) / 1000000), g_app.error);
             // Android Auto's headunit server is a serial proxy: once one connection is parked
             // inside the phone, later ones are accepted and never answered (Open Headunit,

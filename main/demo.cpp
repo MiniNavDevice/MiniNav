@@ -8,8 +8,13 @@
 #include "app.h"
 
 static const char *TAG = "demo";
+#if CONFIG_AAM_SMALL_MAP   // the same drive, drawn at 320x240
+extern const uint8_t demo_start_bin[] asm("_binary_demo_small_h264_start");
+extern const uint8_t demo_end_bin[] asm("_binary_demo_small_h264_end");
+#else
 extern const uint8_t demo_start_bin[] asm("_binary_demo_h264_start");
 extern const uint8_t demo_end_bin[] asm("_binary_demo_h264_end");
+#endif
 
 static int next_start_code(const uint8_t *p, int n, int from) {
     for (int i = from; i + 3 < n; i++)

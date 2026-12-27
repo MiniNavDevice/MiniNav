@@ -18,7 +18,10 @@ static const char *TAG = "main";
 aam_state_t g_app;
 
 extern uint32_t g_aap_rx_bytes, g_aap_decrypt_us, g_aap_frames;
-extern uint32_t g_vid_frames, g_vid_dropped, g_vid_decode_us, g_vid_scale_us, g_vid_errors;
+extern uint32_t g_vid_frames, g_vid_dropped, g_vid_decode_us, g_vid_scale_us, g_vid_wait_us, g_vid_idle_us, g_vid_errors;
+extern volatile uint32_t g_aap_reply_us;
+extern uint32_t g_lcd_frames, g_lcd_push_us;
+extern uint32_t g_h264_blocks, g_h264_kept, g_h264_slow;
 
 static const char *stage_name(int s) {
     static const char *names[] = { "boot", "ap", "phone", "tcp", "version", "tls", "discovery", "video" };
@@ -109,18 +112,31 @@ static void console_poll(void) {
 
 static void stats(void) {
     static int64_t last;
-    static uint32_t f0, d0, dec0, sc0, rx0, dc0, fr0;
+    static uint32_t f0, d0, dec0, sc0, wt0, id0, lf0, lp0, bl0, kp0, sl0, rx0, dc0, fr0;
     int64_t now = esp_timer_get_time();
     if (now - last < 10000000) return;  // every 10 s
     float sec = (now - last) / 1e6f;
     last = now;
     uint32_t f = g_vid_frames - f0, dec = g_vid_decode_us - dec0, sc = g_vid_scale_us - sc0;
+    uint32_t bl = g_h264_blocks - bl0, kp = g_h264_kept - kp0, sl = g_h264_slow - sl0;
+    bl0 += bl; kp0 += kp; sl0 += sl;
+    uint32_t reply = g_aap_reply_us, id = g_vid_idle_us - id0;
+    g_aap_reply_us = UINT32_MAX;
+    uint32_t wt = g_vid_wait_us - wt0, lf = g_lcd_frames - lf0, lp = g_lcd_push_us - lp0;
     uint32_t rx = g_aap_rx_bytes - rx0, dc = g_aap_decrypt_us - dc0, fr = g_aap_frames - fr0, dr = g_vid_dropped - d0;
     f0 = g_vid_frames; d0 = g_vid_dropped; dec0 = g_vid_decode_us; sc0 = g_vid_scale_us;
+    id0 = g_vid_idle_us;
+    wt0 = g_vid_wait_us; lf0 = g_lcd_frames; lp0 = g_lcd_push_us;
     rx0 = g_aap_rx_bytes; dc0 = g_aap_decrypt_us; fr0 = g_aap_frames;
-    if (f)  // only while video is playing
-        ESP_LOGI(TAG, "[perf] %s fps=%.1f decode=%.1fms scale=%.1fms | rx=%.0fKB/s frames=%u decrypt=%.2fms/frame | dropped=%u errors=%u | psram %uKB internal %uKB",
-                 g_app.demo ? "demo" : stage_name(g_app.stage), f / sec, f ? dec / 1000.0f / f : 0, f ? sc / 1000.0f / f : 0,
+    // Only while video is playing. Scaling overlaps the next decode; `wait` is the part the decoder
+    // had to wait for, so the decode core is the limit when fps is near 1000 / (decode + wait).
+    // `idle` is the time it had no frame to work on; `reply` the phone's fastest answer to an ACK.
+    // `kept`: blocks h264_fast.cpp did not copy; `slow`: blocks built in PSRAM, for want of internal RAM.
+    if (f)
+        ESP_LOGI(TAG, "[perf] %s fps=%.1f decode=%.1fms wait=%.1fms idle=%.1fms scale=%.1fms kept=%u%% slow=%u%% | lcd fps=%.1f push=%.1fms | reply=%.0fms rx=%.0fKB/s frames=%u decrypt=%.2fms/frame | dropped=%u errors=%u | psram %uKB internal %uKB",
+                 g_app.demo ? "demo" : stage_name(g_app.stage), f / sec, dec / 1000.0f / f, wt / 1000.0f / f, id / 1000.0f / f, sc / 1000.0f / f,
+                 (unsigned)(bl ? 100 * kp / bl : 0), (unsigned)(bl ? 100 * sl / bl : 0),
+                 lf / sec, lf ? lp / 1000.0f / lf : 0, reply == UINT32_MAX ? 0 : reply / 1000.0f,
                  rx / 1024.0f / sec, (unsigned)fr, fr ? dc / 1000.0f / fr : 0, (unsigned)dr, (unsigned)g_vid_errors,
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) >> 10),
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) >> 10));

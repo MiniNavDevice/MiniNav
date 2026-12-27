@@ -38,6 +38,15 @@ menu "MiniNav (Android Auto minimap)"
             800x480 minus 2 x 80 px leaves a 640x480 (4:3) UI area, the same shape as the LCD.
             Android Auto treats margin_width as the total of both sides.
 
+    config AAM_SMALL_MAP
+        bool "Ask Android Auto for a 320x240 map (faster, text a little less smooth)"
+        default y
+        help
+            Android Auto then draws the map at the LCD's own size in the middle of the 800x480
+            video, at half the density, so everything keeps its size on the screen. The rest of the
+            video stays black, which leaves the decoder and the memory bus far less to do. Off: a
+            640x480 map that the board scales down 2:1. The margin settings below apply only then.
+
     config AAM_HIDE_RAIL
         bool "Hide Android Auto's app rail (crop it off; map gets the whole screen)"
         default y

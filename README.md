@@ -84,6 +84,7 @@ Change names and passwords with `idf.py menuconfig` → *MiniNav (Android Auto m
 | Access point name / password / channel | MiniNav / mininav123 / 6 |
 | Phone hotspot name / password | MiniNavHotspot / mininav123 |
 | Video density (bigger labels when higher) | 200 dpi |
+| 320x240 map instead of 640x480 (much faster, text a little less smooth) | on |
 | Hide Android Auto's app bar | on |
 | Right-hand drive | on |
 
@@ -105,7 +106,8 @@ main/net.cpp        WiFi (access point + phone hotspot)
 main/aap.cpp        Android Auto protocol: framing, TLS, channels, input
 main/lwip_hooks.c   TCP hook that clears a stale session on the phone after a reset
 main/video.cpp      H.264 decoder, crop and scale to the LCD
-main/demo.cpp       built-in demo clip (main/demo.h264)
+main/h264_fast.cpp  keeps the decoder from rewriting unchanged picture areas
+main/demo.cpp       built-in demo clip (main/demo.h264, demo_small.h264)
 tools/              helper scripts (display library fetch, dev tools)
 docs/               the guide website (GitHub Pages): web flasher (flash/), case STLs (case/)
 ```

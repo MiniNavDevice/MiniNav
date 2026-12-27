@@ -156,3 +156,13 @@ for k in range(n):
 enc.stdin.close()
 enc.wait()
 print(f"wrote {OUT}: {os.path.getsize(OUT) // 1024} KB, {n} frames")
+
+# ---- the same clip for CONFIG_AAM_SMALL_MAP: the UI at 320x240 in the middle of the frame ------
+SMALL = os.path.join(os.path.dirname(OUT), "demo_small.h264")
+subprocess.check_call([ffmpeg, "-y", "-loglevel", "error", "-r", str(FPS), "-f", "h264", "-i", OUT,
+                       "-vf", f"crop={UI_W}:{H}:{MARGIN}:0,scale=320:240:flags=area,pad={W}:{H}:240:120",
+                       "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1", "-pix_fmt", "yuv420p",
+                       "-preset", "medium", "-g", "60", "-bf", "0", "-b:v", "1500k", "-maxrate", "2500k",
+                       "-bufsize", "2500k", "-x264-params", "slices=1:sliced-threads=0:aud=0",
+                       "-f", "h264", SMALL])
+print(f"wrote {SMALL}: {os.path.getsize(SMALL) // 1024} KB")

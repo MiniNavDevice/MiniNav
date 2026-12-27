@@ -94,11 +94,15 @@ public:
 
 static LGFX lcd;
 
+uint32_t g_lcd_frames, g_lcd_push_us;  // video frames pushed to the LCD, stats only
+
 // ---- frame hand-off ---------------------------------------------------------
 // Four PSRAM frames: on the wire, pending, being filled, and the last one shown (kept intact so
 // it can be re-pushed with or without the banner on a still map). The newest frame wins.
 #define NFB 4
-#define STRIP_LINES 16
+// dma_idle() sleeps in 1 ms ticks, so a strip should take just under one: 14 lines are 0.90 ms at
+// 80 MHz. 16 lines (1.02 ms) just miss the tick and cost two each, 30 ms a frame instead of 18.
+#define STRIP_LINES 14
 static uint16_t *s_fb[NFB];
 static uint16_t *s_strip[2];          // internal DMA-capable bounce buffers
 static volatile int s_pending = -1;   // index waiting for the display task
@@ -296,7 +300,7 @@ static void render_status(void) {
 #define TOAST_X ((LCD_W - TOAST_W) / 2)
 #define TOAST_Y 12
 static LGFX_Sprite s_toast_spr(&lcd);
-static uint8_t s_toast_alpha[TOAST_W * TOAST_H];
+static uint8_t *s_toast_alpha;   // in PSRAM: the decoder needs the internal RAM
 static bool s_toast_on;   // blend the banner into pushed frames
 static char s_toast[48];
 static volatile uint32_t s_toast_until;   // millis() deadline, 0 = none
@@ -316,6 +320,8 @@ static void render_toast(void) {
         s_toast_spr.setColorDepth(16);
         s_toast_spr.setPsram(true);   // internal RAM is tight
         s_toast_spr.createSprite(TOAST_W, TOAST_H);
+        s_toast_alpha = (uint8_t *)heap_caps_malloc(TOAST_W * TOAST_H, MALLOC_CAP_SPIRAM);
+        assert(s_toast_alpha);
         // pill coverage: distance to a stadium shape, 1 px soft edge
         const float rad = TOAST_H / 2.0f;
         for (int y = 0; y < TOAST_H; y++)
@@ -360,7 +366,7 @@ static void overlay_toast(uint16_t *strip, int y0, int lines) {
 }
 
 // Waits for the SPI DMA by sleeping a tick at a time instead of spinning: the display task
-// outranks the decoder on core 1, and spinning through a 15 ms frame push stole that time from it.
+// outranks the decoder on core 1, and spinning through a frame push stole that time from it.
 static inline void dma_idle(bool yield) {
     if (yield) while (lcd.dmaBusy()) vTaskDelay(1);
     else lcd.waitDMA();
@@ -529,7 +535,10 @@ static void display_task(void *) {
         portEXIT_CRITICAL(&s_fb_lock);
         bool video = g_app.stage >= STAGE_VIDEO || g_app.demo;
         if (idx >= 0 && video) {
+            int64_t t0 = esp_timer_get_time();
             push_frame(s_fb[idx]);
+            g_lcd_push_us += esp_timer_get_time() - t0;
+            g_lcd_frames++;
             s_last = idx;
         }
         if (idx >= 0) {
@@ -716,8 +725,8 @@ static void touch_poll(void) {
         return;
     }
     if (pressed) {
-        ax = lx * 2 + (g_video_crop_x - g_video_margin_w / 2);  // Android Auto UI coordinates (no margin; past a hidden left rail)
-        ay = ly * 2;
+        ax = lx * VIEW_SCALE + (g_video_crop_x - g_video_margin_w / 2);  // Android Auto UI coordinates (no margin; past a hidden left rail)
+        ay = ly * VIEW_SCALE;
         if (!down) {
             down = true; t_move = now;
             aap_send_touch(0, ax, ay);

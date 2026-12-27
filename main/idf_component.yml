@@ -1,3 +1,4 @@
 dependencies:
   idf: ">=5.3"
-  espressif/esp_h264: "~1.4.1"
+  # 1.5.2 or newer: before that the decoder's two tasks can lose sync between frames and hang
+  espressif/esp_h264: "~1.5.2"
