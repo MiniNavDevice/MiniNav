@@ -21,6 +21,15 @@ static char s_phone_ip[16];      // phone on our access point
 static char s_hotspot_ip[16];    // phone's hotspot gateway, when joined
 static volatile bool s_sta_connected;
 static int s_ap_clients;
+static volatile int s_drop_reason;       // last loss of the phone's WiFi link, either way of meeting it
+static volatile int64_t s_drop_us;
+
+static void note_drop(int reason) {
+    s_drop_reason = reason ? reason : WIFI_REASON_UNSPECIFIED;
+    s_drop_us = esp_timer_get_time();
+}
+
+int net_wifi_drop_since(int64_t t_us) { return s_drop_reason && s_drop_us > t_us ? s_drop_reason : 0; }
 
 static void show_ip(void) {
     char ip[16] = "";
@@ -53,8 +62,10 @@ static void on_event(void *, esp_event_base_t base, int32_t id, void *data) {
         wifi_sta_list_t list;
         esp_wifi_ap_get_sta_list(&list);
         s_ap_clients = list.num;
-        ESP_LOGI(TAG, "a station left, %d still connected", list.num);
+        int reason = ((wifi_event_ap_stadisconnected_t *)data)->reason;
+        ESP_LOGI(TAG, "a station left (reason %d), %d still connected", reason, list.num);
         if (list.num == 0) {
+            note_drop(reason);
             portENTER_CRITICAL(&s_lock);
             s_phone_ip[0] = 0;
             portEXIT_CRITICAL(&s_lock);
@@ -86,7 +97,10 @@ static void on_event(void *, esp_event_base_t base, int32_t id, void *data) {
         s_hotspot_ip[0] = 0;
         portEXIT_CRITICAL(&s_lock);
         if (had) {
-            ESP_LOGI(TAG, "left phone hotspot");
+            int reason = ((wifi_event_sta_disconnected_t *)data)->reason;
+            note_drop(reason);
+            ESP_LOGW(TAG, "left phone hotspot (reason %d)", reason);
+            if (s_ap_clients == 0) esp_wifi_connect();  // rejoin now, not at the next 10 s look
             show_ip();
             display_request_status();
         }

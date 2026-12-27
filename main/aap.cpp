@@ -33,6 +33,8 @@
 #include "app.h"
 #include "pb.h"
 #include "aap_cert.h"
+#include "lwip_hooks.h"
+#include "lwip/sys.h"
 
 static const char *TAG = "aap";
 #ifndef CONFIG_AAM_SPEECH_AUDIO
@@ -84,6 +86,8 @@ static int s_sock = -1;
 static volatile bool s_encrypted;
 static volatile bool s_alive;            // session up and allowed to send
 static volatile bool s_sensor_open;
+static volatile bool s_bye;              // bye-bye sent or received
+static volatile bool s_restart;          // board asked for a new session (layout change)
 static volatile int32_t s_video_session = 0;
 static int32_t s_session_ids[NCH];
 static SemaphoreHandle_t s_tx_lock;      // one TLS context: every encrypt and decrypt holds this
@@ -92,6 +96,11 @@ static uint8_t *s_tx_buf;
 static TaskHandle_t s_ack_task;          // sends video ACKs so the decoder never waits on the TLS lock
 
 struct assembly { uint8_t *buf; size_t cap, len; bool active, overflow; };
+// Why the last read failed, for the message on the status screen.
+enum rx_end { RX_ERROR, RX_CLOSED, RX_TIMEOUT, RX_WIFI };
+static rx_end s_rx_end;
+static int s_rx_errno;
+
 static uint8_t *s_scratch;  // plaintext of messages too big for their channel buffer (e.g. album art), dropped
 static assembly s_asm[NCH];
 
@@ -178,12 +187,20 @@ static bool tcp_recv_all(uint8_t *p, size_t n, int idle_ms, int body_ms) {
     while (got < n) {
         int r = recv(s_sock, p + got, n - got, 0);
         if (r > 0) { got += r; g_aap_rx_bytes += r; continue; }
-        if (r == 0) { ESP_LOGW(TAG, "phone closed the connection"); return false; }
-        if (errno != EAGAIN && errno != EWOULDBLOCK) { ESP_LOGW(TAG, "recv failed: errno %d", errno); return false; }
+        if (r == 0) { ESP_LOGW(TAG, "phone closed the connection"); s_rx_end = RX_CLOSED; return false; }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            s_rx_errno = errno;
+            s_rx_end = RX_ERROR;
+            ESP_LOGW(TAG, "recv failed: errno %d", s_rx_errno);
+            return false;
+        }
         esp_task_wdt_reset();
+        char ip[16];
+        if (!net_phone_ip(ip, sizeof ip)) { ESP_LOGW(TAG, "phone left the WiFi"); s_rx_end = RX_WIFI; return false; }
         int limit = got ? body_ms : idle_ms;
         if ((esp_timer_get_time() - start) / 1000 > limit) {
             ESP_LOGW(TAG, "recv timeout (%u of %u bytes)", (unsigned)got, (unsigned)n);
+            s_rx_end = RX_TIMEOUT;
             return false;
         }
         if (!s_alive && s_encrypted) return false;
@@ -365,12 +382,28 @@ void aap_send_video_ack(void) {
     send_pb(CH_VIDEO, MEDIA_ACK, &w);
 }
 
+// Android Auto sends no video while nothing on its screen moves, and its headunit server may not
+// ping by itself; it does answer ours. Without them a healthy but idle session looks dead to
+// run_session after 20 s (Open Headunit, AapTransport.kt).
+#define PING_EVERY_US 2000000
+static void send_ping(void) {
+    uint8_t b[16]; pb_w w; pb_init(&w, b, sizeof b);
+    pb_int(&w, 1, esp_timer_get_time() * 1000);  // nanoseconds
+    send_pb(CH_CONTROL, MSG_PING_REQUEST, &w);
+}
+
 // The video task only queues ACKs: sending one means waiting for the TLS lock, which the
-// network task holds while it decrypts (up to a few ms per 16 KB frame).
+// network task holds while it decrypts (up to a few ms per 16 KB frame). Also sends the pings.
 static void ack_task(void *) {
+    int64_t last_ping = 0;
     for (;;) {
-        ulTaskNotifyTake(pdFALSE, portMAX_DELAY);  // one ACK per queued frame
-        aap_send_video_ack();
+        if (ulTaskNotifyTake(pdFALSE, pdMS_TO_TICKS(250))) aap_send_video_ack();  // one ACK per queued frame
+        int64_t now = esp_timer_get_time();
+        if (now - last_ping >= PING_EVERY_US && s_alive && s_encrypted && !s_bye && !s_restart &&
+            g_app.stage >= STAGE_DISCOVERY) {
+            last_ping = now;
+            send_ping();
+        }
     }
 }
 
@@ -574,8 +607,6 @@ static inline void log_message(uint8_t ch, uint16_t id, const uint8_t *p, size_t
 #endif
 }
 
-static bool s_bye;
-static volatile bool s_restart;   // board asked for a new session (layout change)
 
 void aap_restart_session(void) {
     if (!s_alive || g_app.stage < STAGE_DISCOVERY) return;  // not connected: the next session uses the new layout anyway
@@ -835,7 +866,20 @@ static void say_goodbye(void) {
     ESP_LOGW(TAG, "bye-bye sent, no answer");
 }
 
+// Puts the actual cause on the status screen; "v4" is the version of the reconnect logic.
+static void explain_end(int64_t session_start) {
+    vTaskDelay(pdMS_TO_TICKS(100));  // the WiFi event may arrive just after the socket error
+    int wifi = net_wifi_drop_since(session_start);
+    if (wifi || s_rx_end == RX_WIFI) app_set_error("WiFi dropped (%d), rejoining [v4]", wifi);
+    else if (s_rx_end == RX_CLOSED || (s_rx_end == RX_ERROR && s_rx_errno == ECONNRESET)) app_set_error("Phone closed the connection [v4]");
+    else if (s_rx_end == RX_TIMEOUT) app_set_error("Phone silent for 20 s [v4]");
+    else app_set_error("Connection lost (%d) [v4]", s_rx_errno);
+}
+
 static void run_session(void) {
+    int64_t session_start = esp_timer_get_time();
+    s_rx_end = RX_ERROR;
+    s_rx_errno = 0;
     s_encrypted = false;
     s_alive = true;
     s_sensor_open = false;
@@ -851,8 +895,7 @@ static void run_session(void) {
     while (!s_bye) {
         frame_hdr h;
         if (!read_frame(&h, 20000)) {
-            if (g_app.stage < STAGE_VIDEO) app_set_error("Phone went quiet");
-            else app_set_error("Connection lost");
+            explain_end(session_start);
             break;
         }
         esp_task_wdt_reset();
@@ -894,17 +937,71 @@ static void run_session(void) {
     else if (s_encrypted) say_goodbye();
 }
 
+// After a bye-bye (layout switch, or the phone ended Android Auto) the phone still has to take its
+// session down. Let it close the connection itself, for up to 2 s, rather than cut it off with the
+// RST of close_socket. Whatever it still sends is dropped.
+static void let_phone_close(void) {
+    s_alive = false;  // nothing more to send
+    static uint8_t drop[512];
+    int64_t until = esp_timer_get_time() + 2000000;
+    while (esp_timer_get_time() < until) {
+        int n = recv(s_sock, drop, sizeof drop, MSG_DONTWAIT);
+        if (n > 0) continue;
+        if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+            ESP_LOGI(TAG, "phone closed the session after bye-bye");
+            return;
+        }
+        esp_task_wdt_reset();
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    ESP_LOGW(TAG, "phone kept the connection open after bye-bye");
+}
+
 static void close_socket(void) {
     xSemaphoreTake(s_tx_lock, portMAX_DELAY);
     s_alive = false;
     s_encrypted = false;
-    if (s_sock >= 0) { shutdown(s_sock, SHUT_RDWR); close(s_sock); s_sock = -1; }
+    if (s_sock >= 0) {
+        // Close with a RST: a normal close leaves our fixed local port in TIME_WAIT, and the next
+        // connect() would fail with EADDRINUSE. lwIP only sends the RST while data is unsent or
+        // unacknowledged, hence the extra byte (the session is over, the phone ignores it).
+        struct linger lg = { 1, 0 };
+        setsockopt(s_sock, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+        send(s_sock, "", 1, MSG_DONTWAIT);
+        close(s_sock);
+        s_sock = -1;
+    }
     xSemaphoreGive(s_tx_lock);
 }
 
-static bool connect_phone(const char *ip) {
+// Android Auto's server can miss a connection made sooner than this after a session ends, however it
+// ended, and then answers nothing until it is restarted.
+#define PHONE_SETTLE_MS 5000
+
+// The phone keeps resending data of the session a reset cut off. If that reaches the board before it
+// connects, lwIP's RST ends the old session and connect_phone finds nothing to clear, so the pause
+// after a RST is needed here too.
+static void wait_for_phone_settle(void) {
+    uint32_t seen = g_aap_stray_count;
+    if (!seen || sys_now() - g_aap_stray_ms >= PHONE_SETTLE_MS) return;
+    ESP_LOGW(TAG, "old phone session ended by a RST (%u stray packets): waiting before connecting", (unsigned)seen);
+    if (!g_app.error[0]) app_set_error("Cleared old session, reconnecting");  // else keep why the last one ended
+    while (sys_now() - g_aap_stray_ms < PHONE_SETTLE_MS) {
+        esp_task_wdt_reset();
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
+
+enum connect_result { CONNECT_OK, CONNECT_FAILED, CONNECT_CLEARED };
+
+// After a reset or power cut the phone still holds the old session, and its headunit server accepts
+// a new connection but never answers it. Connecting from the same local port as before makes our SYN
+// land on that old session instead: the phone answers with an ACK, lwIP replies with a RST, and the
+// old session is gone. The hook in lwip_hooks.c reports that; the result is then CONNECT_CLEARED and
+// the caller connects again after a pause. (Found by rootxess, issue #3.)
+static connect_result connect_phone(const char *ip) {
     int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s < 0) return false;
+    if (s < 0) return CONNECT_FAILED;
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(CONFIG_AAM_PHONE_PORT);
@@ -920,11 +1017,28 @@ static bool connect_phone(const char *ip) {
     // connect hang ~18 s (ARP retries), long enough to trip the task watchdog.
     int fl = fcntl(s, F_GETFL, 0);
     fcntl(s, F_SETFL, fl | O_NONBLOCK);
-    int rc = connect(s, (struct sockaddr *)&addr, sizeof addr);
+    struct sockaddr_in local = {};
+    local.sin_family = AF_INET;
+    local.sin_port = htons(AAP_LOCAL_PORT);
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    g_aap_stale_session = false;
+    int rc = bind(s, (struct sockaddr *)&local, sizeof local);
+    if (rc == 0) rc = connect(s, (struct sockaddr *)&addr, sizeof addr);
     if (rc != 0 && errno == EINPROGRESS) {
-        fd_set wf; FD_ZERO(&wf); FD_SET(s, &wf);
-        struct timeval ct = { 4, 0 };
-        rc = select(s + 1, NULL, &wf, NULL, &ct) == 1 ? 0 : -1;
+        // Wait in short steps, to close the socket as soon as the hook has seen an old session.
+        int ready = 0;
+        for (int t = 0; t < 4000 && ready == 0 && !g_aap_stale_session; t += 50) {
+            fd_set wf; FD_ZERO(&wf); FD_SET(s, &wf);
+            struct timeval ct = { 0, 50000 };
+            ready = select(s + 1, NULL, &wf, NULL, &ct);
+        }
+        if (g_aap_stale_session) {
+            close(s);
+            ESP_LOGW(TAG, "phone still held the session from before a reset: cleared it");
+            if (!g_app.error[0]) app_set_error("Cleared old session, reconnecting");
+            return CONNECT_CLEARED;
+        }
+        rc = ready == 1 ? 0 : -1;
         if (rc == 0) {
             int err = 0; socklen_t el = sizeof err;
             getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &el);
@@ -941,16 +1055,16 @@ static bool connect_phone(const char *ip) {
                  e == ECONNREFUSED ? ", refused: is the headunit server started?" : "");
         app_set_error(e == ECONNREFUSED ? "Port %d refused: start headunit server" : "Phone not reachable (%d)",
                       e == ECONNREFUSED ? CONFIG_AAM_PHONE_PORT : e);
-        return false;
+        return CONNECT_FAILED;
     }
     s_sock = s;
-    return true;
+    return CONNECT_OK;
 }
 
 static void aap_task(void *) {
     esp_task_wdt_add(NULL);
     char ip[16];
-    int silent = 0;
+    int silent = 0, cleared = 0;
 #if CONFIG_AAM_SERIAL_TRANSPORT
     for (;;) {
         esp_task_wdt_reset();
@@ -977,11 +1091,16 @@ static void aap_task(void *) {
         }
         if (g_app.stage < STAGE_PHONE || g_app.stage > STAGE_PHONE) app_set_stage(STAGE_PHONE);
         ESP_LOGI(TAG, "connecting to %s:%d", ip, CONFIG_AAM_PHONE_PORT);
-        if (connect_phone(ip)) {
+        int wait_ms = 3000;
+        wait_for_phone_settle();
+        connect_result res = connect_phone(ip);
+        if (res == CONNECT_CLEARED) { cleared++; wait_ms = PHONE_SETTLE_MS; }
+        if (res == CONNECT_OK) {
             int64_t t0 = esp_timer_get_time();
             ESP_LOGI(TAG, "TCP connected (go/no-go passed)");
             app_set_stage(STAGE_TCP);
             run_session();
+            if (s_bye || s_restart) let_phone_close();
             close_socket();
             video_reset();
             ESP_LOGW(TAG, "session ended after %d s: %s", (int)((esp_timer_get_time() - t0) / 1000000), g_app.error);
@@ -991,11 +1110,12 @@ static void aap_task(void *) {
             // and tell the user to restart the server.
             silent = g_app.stage == STAGE_TCP ? silent + 1 : 0;
             app_set_stage(STAGE_PHONE);
+            wait_ms = PHONE_SETTLE_MS;
         }
-        int wait_ms = s_restart ? 300 : 3000;
         s_restart = false;
         if (silent >= 3) {
-            app_set_error("Phone stuck: Stop + Start headunit server");
+            // v4 = this reconnect logic, c = old sessions cleared, r = stray packets seen since boot
+            app_set_error("Stop + Start headunit server [v4 c%d r%u]", cleared, (unsigned)g_aap_stray_count);
             if (silent == 3) ESP_LOGW(TAG, "phone accepts but never answers: restart its headunit server; retrying every 20 s");
             wait_ms = 20000;
         }

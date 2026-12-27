@@ -40,6 +40,11 @@ CONFIG_LWIP_TCP_RECVMBOX_SIZE=64
 CONFIG_LWIP_TCPIP_RECVMBOX_SIZE=64
 CONFIG_LWIP_TCP_MSS=1436
 
+# Connections to the phone reuse one local port (main/lwip_hooks.h): close them with a RST, and if
+# one still closes normally keep the port busy for 10 s instead of 120 s
+CONFIG_LWIP_SO_LINGER=y
+CONFIG_LWIP_TCP_MSL=5000
+
 # Android Auto TLS 1.2 client on the S3 crypto hardware
 CONFIG_MBEDTLS_HARDWARE_AES=y
 CONFIG_MBEDTLS_HARDWARE_SHA=y

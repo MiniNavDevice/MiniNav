@@ -90,8 +90,11 @@ Change names and passwords with `idf.py menuconfig` → *MiniNav (Android Auto m
 ## Known issues
 
 - Touch reaches Android Auto's launcher and lists, but not the Maps view itself.
-- If the screen sticks at "Version", restart the phone's headunit server
-  (three-dot menu → Stop, then Start headunit server).
+- After a power cut or reset mid-drive the phone still holds the old session. The board clears it and
+  reconnects by itself after about 5 s. If the screen still sticks at "Version", restart the phone's
+  headunit server (three-dot menu → Stop, then Start headunit server).
+- When a session ends unexpectedly the status screen says why: "WiFi dropped (code)", "Phone closed the
+  connection" or "Phone silent for 20 s".
 
 ## Code layout
 
@@ -100,6 +103,7 @@ main/app_main.cpp   start-up, inputs, serial console
 main/board.cpp      display, connection screen, BOOT button, touch, IMU
 main/net.cpp        WiFi (access point + phone hotspot)
 main/aap.cpp        Android Auto protocol: framing, TLS, channels, input
+main/lwip_hooks.c   TCP hook that clears a stale session on the phone after a reset
 main/video.cpp      H.264 decoder, crop and scale to the LCD
 main/demo.cpp       built-in demo clip (main/demo.h264)
 tools/              helper scripts (display library fetch, dev tools)

@@ -68,6 +68,7 @@ bool sd_ready(void);
 // net.cpp
 void net_start(void);
 bool net_phone_ip(char *out, int len);  // latest phone IP, false if none
+int net_wifi_drop_since(int64_t t_us);  // WiFi reason code if the phone link dropped after t_us, else 0
 
 // aap.cpp
 void aap_start(void);
